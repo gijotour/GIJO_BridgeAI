@@ -1,0 +1,132 @@
+name: 윈도우 시험 (배포 안 함)
+
+# 작업 가지와 PR 에서 설치 파일을 실제로 만들어, 지금 배포된 판이 자동 업데이트로 새 판이 되는지 본다.
+# 업데이트가 깨진 판이 나가면 사용자는 그다음 고침도 받지 못한다. 그래서 태그를 올리기 전에 여기서 확인한다.
+# 배포는 하지 않는다. 배포는 release-windows.yml 이 태그에서만 한다.
+on:
+  push:
+    branches:
+      - 'claude/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      # 가짜 SSH 서버로 접속·터널까지 확인한다.
+      - run: npm test
+
+      - name: 설치 파일 만들기
+        run: npm run build:win
+
+      - name: 배포된 판을 깔고, 자동 업데이트로 새 판이 되는지 보기
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'GIJO BridgeAI'
+          $want = (Get-Content node_modules/electron/package.json -Raw | ConvertFrom-Json).version
+          $keys = New-Object -ComObject WScript.Shell
+
+          function Wait-Until($what, $seconds, $test) {
+            foreach ($n in 1..$seconds) {
+              $result = & $test
+              if ($result) { return $result }
+              Start-Sleep -Seconds 1
+            }
+            throw "${seconds}초 안에 되지 않음: $what"
+          }
+
+          function Find-App {
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter "$name.exe" | Select-Object -First 1
+            if (-not $exe) { throw '설치된 프로그램을 찾지 못함' }
+            return $exe
+          }
+
+          function Stop-App {
+            Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 2
+          }
+
+          # 켜서 화면이 열리는지 보고, 안에 든 Electron 이 몇 판인지 읽는다.
+          function Read-Electron($label) {
+            Start-Process -FilePath (Find-App).FullName -ArgumentList '--remote-debugging-port=9333'
+            $page = Wait-Until "$label 화면 열기" 45 {
+              try {
+                Invoke-RestMethod http://127.0.0.1:9333/json/list |
+                  Where-Object { $_.type -eq 'page' -and $_.title -like 'GIJO*' } | Select-Object -First 1
+              } catch { }
+            }
+            $agent = (Invoke-RestMethod http://127.0.0.1:9333/json/version).'User-Agent'
+            Stop-App
+            if ($agent -notmatch 'Electron/([0-9.]+)') { throw "${label}: Electron 판을 읽지 못함" }
+            Write-Host "${label}: 켜짐 · Electron $($Matches[1]) · 창 제목 $($page.title)"
+            return $Matches[1]
+          }
+
+          # 사용자 PC 에서 일어나는 일 그대로: 켜면 새 판을 받고, 「지금 재시작」을 누르면 갈아 끼우고 다시 켜진다.
+          # 받는 곳만 GitHub 대신 이 PC 의 feed 폴더로 바꾼다. 새로 깔리면 그 설정 파일은 원래대로 돌아온다.
+          function Update-App($label) {
+            $exe = Find-App
+            $config = Join-Path $exe.DirectoryName 'resources\app-update.yml'
+            $cache = Get-Content $config | Where-Object { $_ -like 'updaterCacheDirName:*' }
+            Set-Content $config "provider: generic`nurl: http://127.0.0.1:8123`n$cache"
+            Start-Process -FilePath $exe.FullName
+            $dialog = '업데이트 준비 완료'
+            Wait-Until "$label 새 판 받기" 120 { $keys.AppActivate($dialog) } | Out-Null
+            Wait-Until "$label 「지금 재시작」 누르기" 20 {
+              $keys.SendKeys('{ENTER}')
+              Start-Sleep -Milliseconds 500
+              -not $keys.AppActivate($dialog)
+            } | Out-Null
+            Wait-Until "$label 갈아 끼우고 다시 켜지기" 180 {
+              (Test-Path $config) -and (Select-String -Quiet -Pattern 'provider: github' -Path $config) -and
+                (Get-Process -Name $name -ErrorAction SilentlyContinue)
+            } | Out-Null
+            Write-Host "${label}: 새 판을 받아 갈아 끼우고 다시 켜짐"
+            Stop-App
+          }
+
+          New-Item -ItemType Directory -Force released, feed | Out-Null
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern 'GIJO-BridgeAI-Setup-*.exe' --dir released
+          Copy-Item dist/*.exe feed
+          (Get-Content dist/latest.yml -Raw) -replace '(?m)^version: .*$', 'version: 99.0.0' | Set-Content feed/latest.yml
+          Start-Process python -ArgumentList '-m http.server 8123 --bind 127.0.0.1 --directory feed'
+
+          $setup = Start-Process -FilePath (Get-ChildItem released/*.exe | Select-Object -First 1).FullName -ArgumentList '/S' -PassThru
+          if (-not $setup.WaitForExit(180000) -or $setup.ExitCode -ne 0) { throw '배포된 판을 깔지 못함' }
+          Read-Electron '배포된 판' | Out-Null
+
+          Update-App '배포된 판 → 새 판'
+          $now = Read-Electron '새 판'
+          if ($now -ne $want) { throw "새 판의 Electron 이 $want 가 아니라 $now" }
+
+          # 새 판의 업데이트 기능도 살아 있어야 다음 고침을 받는다.
+          Update-App '새 판 → 그다음 판'
+          Read-Electron '그다음 판' | Out-Null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            dist/*.exe
+            dist/latest.yml
+          retention-days: 7
