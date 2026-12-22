@@ -1,7 +1,7 @@
 {
   "name": "gijo-bridgeai",
   "productName": "GIJO BridgeAI",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "노트북에서 원격 GPU 서버에 SSH 로 붙어 GPU 상태를 보고, AI 요청을 SSH 터널로 넘기는 연결 도구",
   "main": "desktop/main.js",
   "scripts": {
