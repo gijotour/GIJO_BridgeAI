@@ -1,0 +1,92 @@
+name: 윈도우 시험 (배포 안 함)
+
+# 작업 가지와 PR 에서 설치 파일을 실제로 만들어, 지금 배포된 판 위에 깔고 켜 본다.
+# 자동 업데이트로 사용자 PC 에 가는 파일이라, 태그를 올리기 전에 여기서 먼저 확인한다.
+# 배포는 하지 않는다. 배포는 release-windows.yml 이 태그에서만 한다.
+on:
+  push:
+    branches:
+      - 'claude/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      # 가짜 SSH 서버로 접속·터널까지 확인한다.
+      - run: npm test
+
+      - name: 설치 파일 만들기
+        run: npm run build:win
+
+      - name: 지금 배포된 판 위에 새 판을 깔고 켜 보기
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'GIJO BridgeAI'
+          $want = (Get-Content node_modules/electron/package.json -Raw | ConvertFrom-Json).version
+
+          function Install-App($path) {
+            $p = Start-Process -FilePath $path -ArgumentList '/S' -PassThru
+            if (-not $p.WaitForExit(180000)) { throw "설치가 3분 안에 끝나지 않음: $path" }
+            if ($p.ExitCode -ne 0) { throw "설치 실패($($p.ExitCode)): $path" }
+          }
+
+          function Test-App($label) {
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter "$name.exe" | Select-Object -First 1
+            if (-not $exe) { throw "${label}: 설치된 프로그램을 찾지 못함" }
+            Start-Process -FilePath $exe.FullName -ArgumentList '--remote-debugging-port=9333'
+            $found = $null
+            foreach ($i in 1..60) {
+              Start-Sleep -Milliseconds 750
+              try {
+                $page = Invoke-RestMethod http://127.0.0.1:9333/json/list | Where-Object { $_.type -eq 'page' -and $_.title -like 'GIJO*' } | Select-Object -First 1
+                if ($page) {
+                  $ua = (Invoke-RestMethod http://127.0.0.1:9333/json/version).'User-Agent'
+                  if ($ua -match 'Electron/([0-9.]+)') { $found = $Matches[1] }
+                  break
+                }
+              } catch { }
+            }
+            Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 2
+            if (-not $found) { throw "${label}: 45초 안에 화면이 열리지 않음" }
+            Write-Host "${label}: 켜짐 · Electron $found · 창 제목 $($page.title)"
+            return $found
+          }
+
+          New-Item -ItemType Directory -Force released | Out-Null
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern 'GIJO-BridgeAI-Setup-*.exe' --dir released
+          Install-App (Get-ChildItem released/*.exe | Select-Object -First 1).FullName
+          Test-App '지금 배포된 판' | Out-Null
+
+          Install-App (Get-ChildItem dist/*.exe | Select-Object -First 1).FullName
+          $now = Test-App '새로 만든 판'
+          if ($now -ne $want) { throw "새 판의 Electron 이 $want 가 아니라 $now" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            dist/*.exe
+            dist/latest.yml
+          retention-days: 7
