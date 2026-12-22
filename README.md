@@ -5,7 +5,7 @@
 메모리가 부족한 노트북이나 일반 PC 에서, 집이나 사무실에 둔 GPU 서버(예: NVIDIA DGX Spark · RTX 워크스테이션)로 AI 연산 요청을 넘깁니다.
 편집기나 파이썬 코드의 Base URL 을 `http://127.0.0.1:3000/v1` 로 바꾸기만 하면 됩니다.
 
-![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)
 
 ---
 
